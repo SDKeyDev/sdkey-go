@@ -19,9 +19,10 @@ const (
 // Error is a protocol or transport failure.
 // License denials (banned, HWID mismatch, etc.) return ValidateResult, not Error.
 type Error struct {
-	Code    ErrorCode
-	Message string
-	Cause   error
+	Code       ErrorCode
+	Message    string
+	ServerCode string // API response "code" when present (e.g. APP_OUTDATED)
+	Cause      error
 }
 
 func (e *Error) Error() string {
@@ -43,4 +44,8 @@ func (e *Error) Unwrap() error {
 
 func newError(code ErrorCode, message string, cause error) *Error {
 	return &Error{Code: code, Message: message, Cause: cause}
+}
+
+func newErrorWithServerCode(code ErrorCode, message, serverCode string, cause error) *Error {
+	return &Error{Code: code, Message: message, ServerCode: serverCode, Cause: cause}
 }

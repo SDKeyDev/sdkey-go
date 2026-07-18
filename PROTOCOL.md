@@ -9,8 +9,9 @@ Wire protocol for official SDKey clients (TypeScript, Python, Go, C++, C#, …).
 
 | Constant | Description |
 |---|---|
-| `API_BASE_URL` | e.g. `https://api.sdkey.dev` |
+| `API_BASE_URL` | e.g. `https://api.sdkey.dev` (no trailing slash) |
 | `APP_ID` | Application UUID |
+| `APP_VERSION` | Exact app version string (must match `applications.version`) |
 | `APP_PUBLIC_KEY` | Ed25519 public key, 32 raw bytes (or base64 of those bytes) |
 
 ## Algorithms
@@ -39,10 +40,16 @@ OKM  = HKDF-SHA256(IKM, salt, info, length=32)
 Request:
 
 ```json
-{ "appId": "<uuid>", "clientNonceB64": "<base64 32 bytes>" }
+{
+  "appId": "<uuid>",
+  "clientNonceB64": "<base64 32 bytes>",
+  "clientVersion": "<exact app version>"
+}
 ```
 
-Response:
+`clientVersion` must exactly match the application's configured version. Mismatch → `APP_OUTDATED`. Banned client IP → `IP_BANNED`. Disabled app → `APP_DISABLED`.
+
+Success response (no `message` field):
 
 ```json
 {
@@ -53,6 +60,16 @@ Response:
   "timestamp": 1720000000,
   "signatureB64": "...",
   "v": 1
+}
+```
+
+Failures are plaintext JSON. Customizable text for `APP_DISABLED` / `APP_OUTDATED` / `IP_BANNED` is in `error`:
+
+```json
+{
+  "success": false,
+  "error": "Client version outdated",
+  "code": "APP_OUTDATED"
 }
 ```
 
@@ -84,7 +101,18 @@ Outer request envelope (HTTPS JSON):
 }
 ```
 
-Inner plaintext (before AES-GCM seal):
+Inner plaintext (before AES-GCM seal) — omit `hwid` when unused:
+
+```json
+{
+  "licenseKey": "SDKY-....",
+  "nonce": "<base64 16 bytes>",
+  "timestamp": 1720000001,
+  "v": 1
+}
+```
+
+With HWID:
 
 ```json
 {
@@ -96,6 +124,8 @@ Inner plaintext (before AES-GCM seal):
 }
 ```
 
+`hwid` is **optional**. When omitted, the server skips HWID lock, HWID mismatch, and HWID-ban checks. IP bans apply regardless of HWID.
+
 Response envelope:
 
 ```json
@@ -105,6 +135,37 @@ Response envelope:
   "ciphertextB64": "...",
   "tagB64": "...",
   "signatureB64": "..."
+}
+```
+
+After AES-GCM open, **both success and failure plaintext include `message`** (not a top-level `error`). Success also includes integer `subscriptionTier` (≥ 0; default `0`):
+
+```json
+{
+  "success": true,
+  "code": "OK",
+  "message": "validated",
+  "status": "active",
+  "expiresAt": "2026-01-01T00:00:00.000Z",
+  "subscriptionTier": 0,
+  "sessionId": "...",
+  "timestamp": 1720000001,
+  "v": 1
+}
+```
+
+Sealed failure plaintext example:
+
+```json
+{
+  "success": false,
+  "code": "HWID_MISMATCH",
+  "message": "Hardware ID mismatch",
+  "status": null,
+  "expiresAt": null,
+  "sessionId": "...",
+  "timestamp": 1720000001,
+  "v": 1
 }
 ```
 
@@ -119,9 +180,9 @@ Skipping step 2 defeats anti-spoof protection.
 
 ## Failure codes (sealed `success: false`)
 
-`SESSION_EXPIRED`, `CLOCK_SKEW`, `REPLAY`, `LICENSE_NOT_FOUND`, `APP_MISMATCH`, `BANNED`, `EXPIRED`, `HWID_MISMATCH`, `DECRYPT_FAIL`, `APP_DISABLED`
+`SESSION_EXPIRED`, `CLOCK_SKEW`, `REPLAY`, `LICENSE_NOT_FOUND`, `APP_MISMATCH`, `BANNED`, `EXPIRED`, `HWID_MISMATCH`, `DECRYPT_FAIL`, `APP_DISABLED`, `APP_OUTDATED`, `HWID_BANNED`, `IP_BANNED`
 
-Cryptographic protocol failures after a valid session typically return HTTP **200** with a sealed body so clients always take the decrypt/verify path.
+Cryptographic protocol failures after a valid session typically return HTTP **200** with a sealed body so clients always take the decrypt/verify path. Session init failures (version / IP / disabled) return plaintext JSON errors.
 
 ## Threat model notes
 

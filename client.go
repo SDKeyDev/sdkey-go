@@ -22,6 +22,7 @@ import (
 type Client struct {
 	apiBaseURL      string
 	appID           string
+	appVersion      string
 	appPublicKeyB64 string
 	httpPost        HTTPPost
 
@@ -38,6 +39,7 @@ func NewClient(opts ClientOptions) *Client {
 	return &Client{
 		apiBaseURL:      strings.TrimRight(opts.APIBaseURL, "/"),
 		appID:           opts.AppID,
+		appVersion:      opts.AppVersion,
 		appPublicKeyB64: opts.AppPublicKeyB64,
 		httpPost:        post,
 	}
@@ -59,7 +61,12 @@ func (c *Client) ClearSession() {
 }
 
 // Init performs the challenge handshake, verifies the signed hello, and derives the AES session key.
+// Sends clientVersion from AppVersion. Failures surface the server error string and code.
 func (c *Client) Init(ctx context.Context) (*SessionState, error) {
+	if c.appVersion == "" {
+		return nil, newError(ErrInitFailed, "AppVersion is required", nil)
+	}
+
 	pub, err := crypto.ImportPublicKey(c.appPublicKeyB64)
 	if err != nil {
 		return nil, newError(ErrUnknown, "invalid app public key", err)
@@ -74,6 +81,7 @@ func (c *Client) Init(ctx context.Context) (*SessionState, error) {
 	status, body, err := c.httpPost(ctx, c.apiBaseURL+"/api/v1/session/init", map[string]any{
 		"appId":          c.appID,
 		"clientNonceB64": crypto.BytesToBase64(clientNonce),
+		"clientVersion":  c.appVersion,
 	})
 	if err != nil {
 		return nil, newError(ErrNetwork, "session init request failed", err)
@@ -85,7 +93,8 @@ func (c *Client) Init(ctx context.Context) (*SessionState, error) {
 		if e, ok := body["error"].(string); ok && e != "" {
 			msg = e
 		}
-		return nil, newError(ErrInitFailed, msg, nil)
+		serverCode, _ := body["code"].(string)
+		return nil, newErrorWithServerCode(ErrInitFailed, msg, serverCode, nil)
 	}
 
 	hkdfSaltB64, _ := body["hkdfSaltB64"].(string)
@@ -128,7 +137,8 @@ func (c *Client) Init(ctx context.Context) (*SessionState, error) {
 	return c.session, nil
 }
 
-// Validate sealed-validates a license key for hwid.
+// Validate sealed-validates a license key.
+// Pass an empty hwid to omit the HWID field (web clients). When present, HWID lock/mismatch/ban apply.
 // Always decrypts then verifies the Ed25519 signature before trusting success.
 func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*ValidateResult, error) {
 	if c.session == nil || c.publicKey == nil {
@@ -145,11 +155,13 @@ func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*Valida
 	}
 
 	inner := map[string]any{
-		"hwid":       hwid,
 		"licenseKey": licenseKey,
 		"nonce":      crypto.BytesToBase64(nonce),
 		"timestamp":  time.Now().Unix(),
 		"v":          crypto.ProtocolVersion,
+	}
+	if hwid != "" {
+		inner["hwid"] = hwid
 	}
 	innerJSON, err := compactJSON(inner)
 	if err != nil {
@@ -186,7 +198,8 @@ func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*Valida
 		if e, ok := envelope["error"].(string); ok && e != "" {
 			msg = e
 		}
-		return nil, newError(ErrValidateResponseInvalid, msg, nil)
+		serverCode, _ := envelope["code"].(string)
+		return nil, newErrorWithServerCode(ErrValidateResponseInvalid, msg, serverCode, nil)
 	}
 
 	plainBytes, err := crypto.OpenAESGCM(session.AESKey, map[string]string{
@@ -232,12 +245,13 @@ func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*Valida
 	message, _ := plaintext["message"].(string)
 
 	return &ValidateResult{
-		Success:   success,
-		Code:      code,
-		Message:   message,
-		Status:    optionalString(plaintext["status"]),
-		ExpiresAt: optionalString(plaintext["expiresAt"]),
-		Timestamp: ts,
+		Success:          success,
+		Code:             code,
+		Message:          message,
+		Status:           optionalString(plaintext["status"]),
+		ExpiresAt:        optionalString(plaintext["expiresAt"]),
+		SubscriptionTier: asIntDefault(plaintext["subscriptionTier"], 0),
+		Timestamp:        ts,
 	}, nil
 }
 
@@ -310,6 +324,17 @@ func asInt64(v any) (int64, error) {
 	default:
 		return 0, fmt.Errorf("not an integer: %T", v)
 	}
+}
+
+func asIntDefault(v any, def int) int {
+	if v == nil {
+		return def
+	}
+	n, err := asInt64(v)
+	if err != nil {
+		return def
+	}
+	return int(n)
 }
 
 func abs64(n int64) int64 {

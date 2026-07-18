@@ -12,6 +12,10 @@ type ClientOptions struct {
 	APIBaseURL string
 	// AppID is the application UUID from the SDKey dashboard.
 	AppID string
+	// AppVersion is the exact application version string. Sent as clientVersion
+	// on session init and client auth; must match applications.version or the
+	// server returns APP_OUTDATED.
+	AppVersion string
 	// AppPublicKeyB64 is the raw Ed25519 public key (32 bytes), standard or URL-safe base64.
 	AppPublicKeyB64 string
 	// HTTPPost optionally overrides the default HTTPS JSON transport (tests / custom agents).
@@ -28,11 +32,13 @@ type SessionState struct {
 
 // ValidateResult is a decrypted, signature-verified license validate response.
 // License denials use Success=false with a code; they are not SdkeyError.
+// User-facing text for both success and failure is in Message (not Error).
 type ValidateResult struct {
-	Success   bool
-	Code      string
-	Message   string
-	Status    *string
-	ExpiresAt *string
-	Timestamp int64
+	Success          bool
+	Code             string
+	Message          string
+	Status           *string
+	ExpiresAt        *string
+	SubscriptionTier int
+	Timestamp        int64
 }
