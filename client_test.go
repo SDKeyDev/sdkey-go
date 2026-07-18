@@ -332,6 +332,177 @@ func TestInitSurfacesServerErrorAndCode(t *testing.T) {
 	}
 }
 
+func TestRegisterLoginUpgradeClientAuth(t *testing.T) {
+	_, publicKeyB64 := generateEd25519Pair(t)
+	appID := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	appVersion := "1.2.3"
+	var lastURL string
+	var lastBody map[string]any
+
+	httpPost := func(ctx context.Context, url string, body map[string]any) (int, map[string]any, error) {
+		lastURL = url
+		lastBody = body
+		if strings.HasSuffix(url, "/api/v1/client/register") {
+			return 201, map[string]any{
+				"success":      true,
+				"sessionToken": "tok-reg",
+				"expiresAt":    "2026-01-01T00:00:00.000Z",
+				"user": map[string]any{
+					"id":            "user-1",
+					"username":      "player1",
+					"email":         nil,
+					"applicationId": appID,
+				},
+				"license": map[string]any{
+					"id":               "lic-1",
+					"status":           "active",
+					"expiresAt":        nil,
+					"subscriptionTier": 1,
+				},
+				"session": map[string]any{
+					"ip":   "203.0.113.1",
+					"hwid": "hwid-1",
+				},
+			}, nil
+		}
+		if strings.HasSuffix(url, "/api/v1/client/login") {
+			return 200, map[string]any{
+				"success":      true,
+				"sessionToken": "tok-login",
+				"expiresAt":    "2026-01-01T00:00:00.000Z",
+				"user": map[string]any{
+					"id":            "user-1",
+					"username":      "player1",
+					"email":         "a@example.com",
+					"applicationId": appID,
+				},
+				"license": nil,
+				"session": map[string]any{
+					"ip":   "203.0.113.1",
+					"hwid": nil,
+				},
+			}, nil
+		}
+		if strings.HasSuffix(url, "/api/v1/client/upgrade") {
+			if _, hasPassword := body["password"]; hasPassword {
+				t.Fatal("upgrade must not send password")
+			}
+			return 200, map[string]any{
+				"success":      true,
+				"sessionToken": "tok-up",
+				"expiresAt":    "2026-01-01T00:00:00.000Z",
+				"user": map[string]any{
+					"id":            "user-1",
+					"username":      "player1",
+					"email":         nil,
+					"applicationId": appID,
+				},
+				"license": map[string]any{
+					"id":               "lic-2",
+					"status":           "active",
+					"expiresAt":        nil,
+					"subscriptionTier": 3,
+				},
+				"session": map[string]any{
+					"ip":   "203.0.113.1",
+					"hwid": "hwid-1",
+				},
+			}, nil
+		}
+		return 404, map[string]any{"error": "not found"}, nil
+	}
+
+	client := sdkey.NewClient(sdkey.ClientOptions{
+		APIBaseURL:      "https://api.example.test",
+		AppID:           appID,
+		AppVersion:      appVersion,
+		AppPublicKeyB64: publicKeyB64,
+		HTTPPost:        httpPost,
+	})
+
+	reg, err := client.Register(context.Background(), sdkey.RegisterOptions{
+		Username:   "player1",
+		Password:   "password123",
+		LicenseKey: "SDKY-AAAA",
+		HWID:       "hwid-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reg.Success || reg.SessionToken != "tok-reg" || reg.License == nil || reg.License.SubscriptionTier != 1 {
+		t.Fatalf("register = %+v", reg)
+	}
+	if !strings.HasSuffix(lastURL, "/api/v1/client/register") {
+		t.Fatalf("url = %s", lastURL)
+	}
+	if lastBody["clientVersion"] != appVersion || lastBody["appId"] != appID {
+		t.Fatalf("register body = %+v", lastBody)
+	}
+
+	login, err := client.Login(context.Background(), sdkey.LoginOptions{
+		Username: "player1",
+		Password: "password123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !login.Success || login.SessionToken != "tok-login" || login.License != nil {
+		t.Fatalf("login = %+v", login)
+	}
+	if _, ok := lastBody["hwid"]; ok {
+		t.Fatalf("login should omit empty hwid: %+v", lastBody)
+	}
+
+	up, err := client.Upgrade(context.Background(), sdkey.UpgradeOptions{
+		Username:   "player1",
+		LicenseKey: "SDKY-BBBB",
+		HWID:       "hwid-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !up.Success || up.License == nil || up.License.SubscriptionTier != 3 {
+		t.Fatalf("upgrade = %+v", up)
+	}
+	if _, hasPassword := lastBody["password"]; hasPassword {
+		t.Fatal("upgrade body must not include password")
+	}
+}
+
+func TestClientAuthSurfacesServerError(t *testing.T) {
+	_, publicKeyB64 := generateEd25519Pair(t)
+
+	httpPost := func(ctx context.Context, url string, body map[string]any) (int, map[string]any, error) {
+		return 403, map[string]any{
+			"success": false,
+			"error":   "License tier must be higher than the current tier",
+			"code":    "TIER_NOT_HIGHER",
+		}, nil
+	}
+
+	client := sdkey.NewClient(sdkey.ClientOptions{
+		APIBaseURL:      "https://api.example.test",
+		AppID:           "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+		AppVersion:      "1.0.0",
+		AppPublicKeyB64: publicKeyB64,
+		HTTPPost:        httpPost,
+	})
+
+	res, err := client.Upgrade(context.Background(), sdkey.UpgradeOptions{
+		Username:   "player1",
+		LicenseKey: "SDKY-LOW",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success || res.Code != "TIER_NOT_HIGHER" {
+		t.Fatalf("result = %+v", res)
+	}
+	if res.Error != "License tier must be higher than the current tier" {
+		t.Fatalf("error = %q", res.Error)
+	}
+}
+
 func TestThrowsSdkeyErrorWhenHelloSignatureIsWrong(t *testing.T) {
 	_, publicKeyB64 := generateEd25519Pair(t)
 	otherPriv, _ := generateEd25519Pair(t)

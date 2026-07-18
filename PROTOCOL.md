@@ -178,11 +178,99 @@ Sealed failure plaintext example:
 
 Skipping step 2 defeats anti-spoof protection.
 
-## Failure codes (sealed `success: false`)
+## Public client auth (plaintext JSON)
+
+These endpoints are **not** sealed. They still require `appId` + `clientVersion` (exact match) and are subject to IP bans. Optional `hwid` follows the same skip-when-omitted rules as validate. Rate limit: 30 / min / IP. Opaque `sessionToken` TTL: 7 days.
+
+### `POST /api/v1/client/register`
+
+```json
+{
+  "appId": "<uuid>",
+  "username": "player1",
+  "password": "••••••••",
+  "email": "optional@example.com",
+  "licenseKey": "SDKY-....",
+  "hwid": "...",
+  "clientVersion": "1.0.0"
+}
+```
+
+Username: 3–64 chars, `[a-zA-Z0-9._-]`. Password: 8–128. `licenseKey` may be required by app setting `requireLicenseToRegister` (default true) → `LICENSE_REQUIRED` when missing. HTTP `201` on success.
+
+### `POST /api/v1/client/login`
+
+```json
+{
+  "appId": "<uuid>",
+  "username": "player1",
+  "password": "••••••••",
+  "hwid": "...",
+  "clientVersion": "1.0.0"
+}
+```
+
+### `POST /api/v1/client/upgrade`
+
+Upgrade the user's linked license with a higher-tier key. **No password** — username + new key only. New key's `subscriptionTier` must be **greater than** the user's current tier (no linked license → current = `0`).
+
+```json
+{
+  "appId": "<uuid>",
+  "username": "player1",
+  "licenseKey": "SDKY-....",
+  "hwid": "...",
+  "clientVersion": "1.0.0"
+}
+```
+
+### Auth success shape
+
+Success has **no** customizable `message` field:
+
+```json
+{
+  "success": true,
+  "sessionToken": "<opaque>",
+  "expiresAt": "2026-01-01T00:00:00.000Z",
+  "user": {
+    "id": "<uuid>",
+    "username": "player1",
+    "email": null,
+    "applicationId": "<uuid>"
+  },
+  "license": {
+    "id": "<uuid>",
+    "status": "active",
+    "expiresAt": null,
+    "subscriptionTier": 1
+  },
+  "session": {
+    "ip": "203.0.113.1",
+    "hwid": "..."
+  }
+}
+```
+
+`license` may be `null` when the user has no linked license. Never send or echo passwords in responses.
+
+## Failure codes
+
+### Sealed validate / crypto session
 
 `SESSION_EXPIRED`, `CLOCK_SKEW`, `REPLAY`, `LICENSE_NOT_FOUND`, `APP_MISMATCH`, `BANNED`, `EXPIRED`, `HWID_MISMATCH`, `DECRYPT_FAIL`, `APP_DISABLED`, `APP_OUTDATED`, `HWID_BANNED`, `IP_BANNED`
 
 Cryptographic protocol failures after a valid session typically return HTTP **200** with a sealed body so clients always take the decrypt/verify path. Session init failures (version / IP / disabled) return plaintext JSON errors.
+
+### Client auth (plaintext JSON error body)
+
+Also: `LICENSE_REQUIRED`, `INVALID_CREDENTIALS`, `USERNAME_TAKEN`, `USER_NOT_FOUND`, `TIER_NOT_HIGHER`, plus shared codes such as `APP_OUTDATED`, `APP_DISABLED`, `IP_BANNED`, `HWID_BANNED`, `LICENSE_NOT_FOUND`, `BANNED`, `EXPIRED`, `APP_MISMATCH`.
+
+Error body — customizable text is in **`error`** (not `message`):
+
+```json
+{ "success": false, "error": "License tier must be higher than the current tier", "code": "TIER_NOT_HIGHER" }
+```
 
 ## Threat model notes
 
@@ -192,3 +280,7 @@ Cryptographic protocol failures after a valid session typically return HTTP **20
 ## Account modes vs validate wire format
 
 Dashboard Private mode does **not** change this validate protocol. Sealed validate still sends plaintext `licenseKey` inside the AES-GCM inner payload.
+
+## Developer tooling (not part of this client SDK)
+
+Cookie or `Authorization: Bearer sdk_live_…` covers dashboard-equivalent management APIs. Those are **not** implemented by this package.

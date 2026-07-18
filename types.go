@@ -42,3 +42,65 @@ type ValidateResult struct {
 	SubscriptionTier int
 	Timestamp        int64
 }
+
+// RegisterOptions is the plaintext register request (password required).
+// Optional fields are omitted from JSON when empty.
+type RegisterOptions struct {
+	Username   string
+	Password   string
+	Email      string
+	LicenseKey string
+	HWID       string
+}
+
+// LoginOptions is the plaintext login request.
+// HWID is omitted from JSON when empty.
+type LoginOptions struct {
+	Username string
+	Password string
+	HWID     string
+}
+
+// UpgradeOptions upgrades a user's linked license (username + license key only; no password).
+// HWID is omitted from JSON when empty.
+type UpgradeOptions struct {
+	Username   string
+	LicenseKey string
+	HWID       string
+}
+
+// ClientUser is the authenticated user returned by register/login/upgrade.
+type ClientUser struct {
+	ID            string
+	Username      string
+	Email         *string
+	ApplicationID string
+}
+
+// ClientLicense is the linked license on an auth success (may be nil).
+type ClientLicense struct {
+	ID               string
+	Status           string
+	ExpiresAt        *string
+	SubscriptionTier int
+}
+
+// ClientSessionInfo is IP/HWID metadata from an auth success.
+type ClientSessionInfo struct {
+	IP   string
+	HWID *string
+}
+
+// ClientAuthResult is a plaintext register/login/upgrade response.
+// Success has no customizable message. Failures put server text in Error (not Message).
+type ClientAuthResult struct {
+	Success      bool
+	SessionToken string
+	ExpiresAt    string
+	User         *ClientUser
+	License      *ClientLicense
+	Session      *ClientSessionInfo
+	// Code and Error are set on failure (server code + customizable error text).
+	Code  string
+	Error string
+}

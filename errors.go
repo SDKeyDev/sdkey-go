@@ -12,12 +12,14 @@ const (
 	ErrResponseSignatureInvalid ErrorCode = "RESPONSE_SIGNATURE_INVALID"
 	ErrSessionMismatch          ErrorCode = "SESSION_MISMATCH"
 	ErrClockSkew                ErrorCode = "CLOCK_SKEW"
+	ErrAuthFailed               ErrorCode = "AUTH_FAILED"
 	ErrNetwork                  ErrorCode = "NETWORK"
 	ErrUnknown                  ErrorCode = "UNKNOWN"
 )
 
 // Error is a protocol or transport failure.
 // License denials (banned, HWID mismatch, etc.) return ValidateResult, not Error.
+// Client auth business failures return ClientAuthResult with Success=false, not Error.
 type Error struct {
 	Code       ErrorCode
 	Message    string

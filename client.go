@@ -19,6 +19,7 @@ import (
 //
 // Flow: Init (session handshake) → Validate (sealed request).
 // Validate calls Init automatically when no session exists.
+// Register / Login / Upgrade are plaintext JSON client-auth helpers (not sealed).
 type Client struct {
 	apiBaseURL      string
 	appID           string
@@ -255,6 +256,118 @@ func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*Valida
 	}, nil
 }
 
+// Register creates a user account via POST /api/v1/client/register (plaintext JSON).
+// Business failures return ClientAuthResult with Success=false and server Error/Code.
+func (c *Client) Register(ctx context.Context, opts RegisterOptions) (*ClientAuthResult, error) {
+	body := map[string]any{
+		"appId":         c.appID,
+		"username":      opts.Username,
+		"password":      opts.Password,
+		"clientVersion": c.appVersion,
+	}
+	if opts.Email != "" {
+		body["email"] = opts.Email
+	}
+	if opts.LicenseKey != "" {
+		body["licenseKey"] = opts.LicenseKey
+	}
+	if opts.HWID != "" {
+		body["hwid"] = opts.HWID
+	}
+	return c.clientAuth(ctx, "/api/v1/client/register", body)
+}
+
+// Login authenticates via POST /api/v1/client/login (plaintext JSON).
+func (c *Client) Login(ctx context.Context, opts LoginOptions) (*ClientAuthResult, error) {
+	body := map[string]any{
+		"appId":         c.appID,
+		"username":      opts.Username,
+		"password":      opts.Password,
+		"clientVersion": c.appVersion,
+	}
+	if opts.HWID != "" {
+		body["hwid"] = opts.HWID
+	}
+	return c.clientAuth(ctx, "/api/v1/client/login", body)
+}
+
+// Upgrade links a higher-tier license via POST /api/v1/client/upgrade.
+// Sends username + licenseKey only (no password).
+func (c *Client) Upgrade(ctx context.Context, opts UpgradeOptions) (*ClientAuthResult, error) {
+	body := map[string]any{
+		"appId":         c.appID,
+		"username":      opts.Username,
+		"licenseKey":    opts.LicenseKey,
+		"clientVersion": c.appVersion,
+	}
+	if opts.HWID != "" {
+		body["hwid"] = opts.HWID
+	}
+	return c.clientAuth(ctx, "/api/v1/client/upgrade", body)
+}
+
+func (c *Client) clientAuth(ctx context.Context, path string, body map[string]any) (*ClientAuthResult, error) {
+	if c.appVersion == "" {
+		return nil, newError(ErrAuthFailed, "AppVersion is required", nil)
+	}
+
+	status, resp, err := c.httpPost(ctx, c.apiBaseURL+path, body)
+	if err != nil {
+		return nil, newError(ErrNetwork, "client auth request failed", err)
+	}
+
+	success, _ := resp["success"].(bool)
+	if status < 200 || status >= 300 || !success {
+		msg := "client auth failed"
+		if e, ok := resp["error"].(string); ok && e != "" {
+			msg = e
+		}
+		code, _ := resp["code"].(string)
+		return &ClientAuthResult{
+			Success: false,
+			Code:    code,
+			Error:   msg,
+		}, nil
+	}
+
+	return parseClientAuthSuccess(resp)
+}
+
+func parseClientAuthSuccess(resp map[string]any) (*ClientAuthResult, error) {
+	result := &ClientAuthResult{
+		Success:      true,
+		SessionToken: stringField(resp, "sessionToken"),
+		ExpiresAt:    stringField(resp, "expiresAt"),
+	}
+
+	if userObj, ok := resp["user"].(map[string]any); ok && userObj != nil {
+		result.User = &ClientUser{
+			ID:            stringField(userObj, "id"),
+			Username:      stringField(userObj, "username"),
+			Email:         optionalString(userObj["email"]),
+			ApplicationID: stringField(userObj, "applicationId"),
+		}
+	}
+
+	if lic, ok := resp["license"].(map[string]any); ok && lic != nil {
+		result.License = &ClientLicense{
+			ID:               stringField(lic, "id"),
+			Status:           stringField(lic, "status"),
+			ExpiresAt:        optionalString(lic["expiresAt"]),
+			SubscriptionTier: asIntDefault(lic["subscriptionTier"], 0),
+		}
+	}
+
+	if sess, ok := resp["session"].(map[string]any); ok && sess != nil {
+		result.Session = &ClientSessionInfo{
+			IP:   stringField(sess, "ip"),
+			HWID: optionalString(sess["hwid"]),
+		}
+	}
+
+	return result, nil
+}
+
 func defaultHTTPPost(ctx context.Context, url string, body map[string]any) (int, map[string]any, error) {
 	payload, err := compactJSON(body)
 	if err != nil {
@@ -353,4 +466,9 @@ func optionalString(v any) *string {
 		return nil
 	}
 	return &s
+}
+
+func stringField(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return s
 }
