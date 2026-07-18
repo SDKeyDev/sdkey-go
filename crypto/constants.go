@@ -11,9 +11,9 @@ const (
 	ServerNonceBytes   = 32
 	ValidateNonceBytes = 16
 
-	AESGCMIVBytes     = 12
-	AESGCMTagBits     = 128
-	AESGCMTagBytes    = 16
+	AESGCMIVBytes      = 12
+	AESGCMTagBits      = 128
+	AESGCMTagBytes     = 16
 	SessionAESKeyBytes = 32
 
 	SessionHKDFInfoPrefix = "sdkey-session-v1"

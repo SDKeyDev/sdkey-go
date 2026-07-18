@@ -20,10 +20,10 @@ type ClientOptions struct {
 
 // SessionState is the active sealed session after a successful Init.
 type SessionState struct {
-	SessionID     string
-	AESKey        []byte
+	SessionID      string
+	AESKey         []byte
 	ServerNonceB64 string
-	HKDFSaltB64   string
+	HKDFSaltB64    string
 }
 
 // ValidateResult is a decrypted, signature-verified license validate response.
