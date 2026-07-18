@@ -2,19 +2,19 @@
 
 Official Go client for [SDKey](https://docs.sdkey.dev) license authentication.
 
-Implements the sealed session protocol: Ed25519-verified handshake, HKDF session keys, and AES-256-GCM validate envelopes. See [PROTOCOL.md](./PROTOCOL.md).
+Implements the sealed session protocol: Ed25519-verified handshake, HKDF session keys, and AES-256-GCM validate envelopes, plus plaintext register/login/upgrade. See [PROTOCOL.md](./PROTOCOL.md).
 
 ## Install
 
 ```bash
-go get github.com/SDKeyDev/sdkey-go@v0.1.0
+go get github.com/SDKeyDev/sdkey-go@v0.2.0
 ```
 
 Requires Go 1.22+.
 
 ## Quick start
 
-Embed these values from the SDKey dashboard when you ship your app:
+Embed these values from the SDKey dashboard when you ship your app. **`AppVersion` must exactly match** the application's configured version or session init / client auth return `APP_OUTDATED`.
 
 ```go
 package main
@@ -31,18 +31,20 @@ func main() {
 	client := sdkey.NewClient(sdkey.ClientOptions{
 		APIBaseURL:      "https://api.sdkey.dev",
 		AppID:           "YOUR_APP_ID",
+		AppVersion:      "1.0.0",
 		AppPublicKeyB64: "YOUR_APP_PUBLIC_KEY_BASE64",
 	})
 
+	// Pass "" for hwid on web clients (omits the JSON key).
 	result, err := client.Validate(context.Background(), "SDKY-XXXX-XXXX-XXXX-XXXX", "machine-hwid")
 	if err != nil {
 		if se, ok := err.(*sdkey.Error); ok {
-			log.Fatalf("%s %s", se.Code, se.Message)
+			log.Fatalf("%s %s (server=%s)", se.Code, se.Message, se.ServerCode)
 		}
 		log.Fatal(err)
 	}
 	if result.Success {
-		fmt.Println("licensed", result.Status, result.ExpiresAt)
+		fmt.Println("licensed", result.Status, result.SubscriptionTier, result.Message)
 	} else {
 		fmt.Println("denied", result.Code, result.Message)
 	}
@@ -50,6 +52,94 @@ func main() {
 ```
 
 `Validate` calls `Init` automatically when no session exists. Sessions last ~15 minutes server-side; on `SESSION_EXPIRED` the client clears local state so the next call re-handshakes.
+
+**HWID** is optional. Omit it (empty string) for web clients — the server skips HWID lock, mismatch, and HWID-ban checks. IP bans still apply.
+
+## Client auth (register / login / upgrade)
+
+These calls are **plaintext JSON** (not AES-sealed). They still send `appId` + `clientVersion`.
+
+```go
+reg, err := client.Register(context.Background(), sdkey.RegisterOptions{
+	Username:   "player1",
+	Password:   "password123",
+	LicenseKey: "SDKY-XXXX-XXXX-XXXX-XXXX", // may be required by app settings
+	HWID:       "machine-hwid",             // optional
+})
+if err != nil {
+	log.Fatal(err)
+}
+if !reg.Success {
+	log.Fatalf("%s: %s", reg.Code, reg.Error)
+}
+fmt.Println("session", reg.SessionToken, reg.ExpiresAt)
+
+login, err := client.Login(context.Background(), sdkey.LoginOptions{
+	Username: "player1",
+	Password: "password123",
+})
+_ = login
+
+// Upgrade: username + license key only (no password). New tier must be strictly higher.
+up, err := client.Upgrade(context.Background(), sdkey.UpgradeOptions{
+	Username:   "player1",
+	LicenseKey: "SDKY-YYYY-YYYY-YYYY-YYYY",
+})
+_ = up
+```
+
+The opaque `sessionToken` from auth is **not** the crypto `sessionId` used for sealed validate.
+
+## Where `message` vs `error` appears
+
+Per-app `responseMessages` may customize these strings. The SDK returns them as-is.
+
+| Surface | Success text field | Failure text field |
+|---|---|---|
+| Session init | *(none)* | `error` (on `*sdkey.Error.Message`, plus `ServerCode`) |
+| Sealed validate | `message` | `message` |
+| Client register/login/upgrade | *(none)* | `error` (on `ClientAuthResult.Error`) |
+
+### Sealed validate success
+
+```json
+{
+  "success": true,
+  "code": "OK",
+  "message": "validated",
+  "status": "active",
+  "expiresAt": null,
+  "subscriptionTier": 0,
+  "sessionId": "...",
+  "timestamp": 1720000001,
+  "v": 1
+}
+```
+
+### Sealed validate failure
+
+```json
+{
+  "success": false,
+  "code": "HWID_MISMATCH",
+  "message": "Hardware ID mismatch",
+  "status": null,
+  "expiresAt": null,
+  "sessionId": "...",
+  "timestamp": 1720000001,
+  "v": 1
+}
+```
+
+### Session init / client auth failure
+
+```json
+{
+  "success": false,
+  "error": "Client version outdated",
+  "code": "APP_OUTDATED"
+}
+```
 
 ## API
 
@@ -59,22 +149,26 @@ func main() {
 |---|---|---|
 | `APIBaseURL` | `string` | API origin (no trailing slash) |
 | `AppID` | `string` | Application UUID |
+| `AppVersion` | `string` | Exact app version → sent as `clientVersion` |
 | `AppPublicKeyB64` | `string` | Raw Ed25519 public key (32 bytes), base64 |
 | `HTTPPost` | `HTTPPost` | Optional HTTP POST override (tests / custom transport) |
 
 ### Methods
 
 - `Init(ctx)` — challenge handshake; verifies the signed hello; derives the AES session key
-- `Validate(ctx, licenseKey, hwid)` — sealed validate; **always** decrypts then verifies the Ed25519 signature before trusting `success`
-- `Session()` / `GetSession()` / `ClearSession()` — inspect or drop the local session
+- `Validate(ctx, licenseKey, hwid)` — sealed validate; empty `hwid` omits the field; **always** decrypts then verifies Ed25519 before trusting `success`
+- `Register(ctx, opts)` / `Login(ctx, opts)` / `Upgrade(ctx, opts)` — plaintext `/api/v1/client/*`
+- `Session()` / `GetSession()` / `ClearSession()` — inspect or drop the local crypto session
 
 ### Errors
 
-Protocol / transport failures return `*sdkey.Error` with a `Code`:
+Protocol / transport failures return `*sdkey.Error` with a `Code` and optional `ServerCode`:
 
-`INIT_FAILED` · `HELLO_SIGNATURE_INVALID` · `VALIDATE_RESPONSE_INVALID` · `RESPONSE_SIGNATURE_INVALID` · `SESSION_MISMATCH` · `CLOCK_SKEW` · `NETWORK`
+`INIT_FAILED` · `HELLO_SIGNATURE_INVALID` · `VALIDATE_RESPONSE_INVALID` · `RESPONSE_SIGNATURE_INVALID` · `SESSION_MISMATCH` · `CLOCK_SKEW` · `AUTH_FAILED` · `NETWORK`
 
-License denials (banned, HWID mismatch, etc.) return a normal `ValidateResult` with `Success=false` — they are not errors.
+License denials return a normal `ValidateResult` with `Success=false`. Auth business failures return `ClientAuthResult` with `Success=false` and server `Error` / `Code`.
+
+This package does **not** implement developer tooling / Bearer (`sdk_live_…`) management APIs.
 
 ## Security notes
 
