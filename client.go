@@ -1,0 +1,331 @@
+package sdkey
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/SDKeyDev/sdkey-go/crypto"
+)
+
+// Client is the SDKey license client.
+//
+// Flow: Init (session handshake) → Validate (sealed request).
+// Validate calls Init automatically when no session exists.
+type Client struct {
+	apiBaseURL      string
+	appID           string
+	appPublicKeyB64 string
+	httpPost        HTTPPost
+
+	publicKey ed25519.PublicKey
+	session   *SessionState
+}
+
+// NewClient constructs a Client from options.
+func NewClient(opts ClientOptions) *Client {
+	post := opts.HTTPPost
+	if post == nil {
+		post = defaultHTTPPost
+	}
+	return &Client{
+		apiBaseURL:      strings.TrimRight(opts.APIBaseURL, "/"),
+		appID:           opts.AppID,
+		appPublicKeyB64: opts.AppPublicKeyB64,
+		httpPost:        post,
+	}
+}
+
+// Session returns the active session, if any.
+func (c *Client) Session() *SessionState {
+	return c.session
+}
+
+// GetSession is an alias for Session (API parity with Python get_session).
+func (c *Client) GetSession() *SessionState {
+	return c.Session()
+}
+
+// ClearSession drops the current session (next Validate will re-init).
+func (c *Client) ClearSession() {
+	c.session = nil
+}
+
+// Init performs the challenge handshake, verifies the signed hello, and derives the AES session key.
+func (c *Client) Init(ctx context.Context) (*SessionState, error) {
+	pub, err := crypto.ImportPublicKey(c.appPublicKeyB64)
+	if err != nil {
+		return nil, newError(ErrUnknown, "invalid app public key", err)
+	}
+	c.publicKey = pub
+
+	clientNonce := make([]byte, crypto.ClientNonceBytes)
+	if _, err := rand.Read(clientNonce); err != nil {
+		return nil, newError(ErrUnknown, "generate client nonce failed", err)
+	}
+
+	status, body, err := c.httpPost(ctx, c.apiBaseURL+"/api/v1/session/init", map[string]any{
+		"appId":          c.appID,
+		"clientNonceB64": crypto.BytesToBase64(clientNonce),
+	})
+	if err != nil {
+		return nil, newError(ErrNetwork, "session init request failed", err)
+	}
+
+	success, _ := body["success"].(bool)
+	if status < 200 || status >= 300 || !success {
+		msg := "session init failed"
+		if e, ok := body["error"].(string); ok && e != "" {
+			msg = e
+		}
+		return nil, newError(ErrInitFailed, msg, nil)
+	}
+
+	hkdfSaltB64, _ := body["hkdfSaltB64"].(string)
+	serverNonceB64, _ := body["serverNonceB64"].(string)
+	sessionID, _ := body["sessionId"].(string)
+	signatureB64, _ := body["signatureB64"].(string)
+
+	hello := map[string]any{
+		"appId":          c.appID,
+		"hkdfSaltB64":    hkdfSaltB64,
+		"serverNonceB64": serverNonceB64,
+		"sessionId":      sessionID,
+		"timestamp":      body["timestamp"],
+		"v":              crypto.ProtocolVersion,
+	}
+
+	ok, err := crypto.VerifySignature(c.publicKey, hello, signatureB64)
+	if err != nil {
+		return nil, newError(ErrHelloSignatureInvalid, "hello signature verification failed", err)
+	}
+	if !ok {
+		return nil, newError(ErrHelloSignatureInvalid, "hello signature verification failed", nil)
+	}
+
+	serverNonce, err := crypto.Base64ToBytes(serverNonceB64)
+	if err != nil {
+		return nil, newError(ErrInitFailed, "invalid serverNonceB64", err)
+	}
+	aesKey, err := crypto.DeriveSessionAESKey(clientNonce, serverNonce, hkdfSaltB64, c.appID)
+	if err != nil {
+		return nil, newError(ErrInitFailed, "session key derivation failed", err)
+	}
+
+	c.session = &SessionState{
+		SessionID:      sessionID,
+		AESKey:         aesKey,
+		ServerNonceB64: serverNonceB64,
+		HKDFSaltB64:    hkdfSaltB64,
+	}
+	return c.session, nil
+}
+
+// Validate sealed-validates a license key for hwid.
+// Always decrypts then verifies the Ed25519 signature before trusting success.
+func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*ValidateResult, error) {
+	if c.session == nil || c.publicKey == nil {
+		if _, err := c.Init(ctx); err != nil {
+			return nil, err
+		}
+	}
+	session := c.session
+	publicKey := c.publicKey
+
+	nonce := make([]byte, crypto.ValidateNonceBytes)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, newError(ErrUnknown, "generate validate nonce failed", err)
+	}
+
+	inner := map[string]any{
+		"hwid":       hwid,
+		"licenseKey": licenseKey,
+		"nonce":      crypto.BytesToBase64(nonce),
+		"timestamp":  time.Now().Unix(),
+		"v":          crypto.ProtocolVersion,
+	}
+	innerJSON, err := compactJSON(inner)
+	if err != nil {
+		return nil, newError(ErrUnknown, "encode validate payload failed", err)
+	}
+
+	sealed, err := crypto.SealAESGCM(session.AESKey, innerJSON)
+	if err != nil {
+		return nil, newError(ErrUnknown, "seal validate payload failed", err)
+	}
+
+	reqBody := map[string]any{
+		"sessionId":     session.SessionID,
+		"ivB64":         sealed.IVB64,
+		"ciphertextB64": sealed.CiphertextB64,
+		"tagB64":        sealed.TagB64,
+	}
+
+	_, envelope, err := c.httpPost(ctx, c.apiBaseURL+"/api/v1/licenses/validate", reqBody)
+	if err != nil {
+		return nil, newError(ErrNetwork, "validate request failed", err)
+	}
+
+	ivB64, _ := envelope["ivB64"].(string)
+	ciphertextB64, _ := envelope["ciphertextB64"].(string)
+	tagB64, _ := envelope["tagB64"].(string)
+	signatureB64, _ := envelope["signatureB64"].(string)
+
+	if ivB64 == "" || ciphertextB64 == "" || tagB64 == "" || signatureB64 == "" {
+		if code, _ := envelope["code"].(string); code == "SESSION_EXPIRED" {
+			c.ClearSession()
+		}
+		msg := "invalid validate response"
+		if e, ok := envelope["error"].(string); ok && e != "" {
+			msg = e
+		}
+		return nil, newError(ErrValidateResponseInvalid, msg, nil)
+	}
+
+	plainBytes, err := crypto.OpenAESGCM(session.AESKey, map[string]string{
+		"ivB64":         ivB64,
+		"ciphertextB64": ciphertextB64,
+		"tagB64":        tagB64,
+	})
+	if err != nil {
+		return nil, newError(ErrValidateResponseInvalid, "decrypt validate response failed", err)
+	}
+
+	plaintext, err := decodeJSONObject(plainBytes)
+	if err != nil {
+		return nil, newError(ErrValidateResponseInvalid, "invalid validate plaintext JSON", err)
+	}
+
+	ok, err := crypto.VerifySignature(publicKey, plaintext, signatureB64)
+	if err != nil {
+		return nil, newError(ErrResponseSignatureInvalid, "response signature verification failed", err)
+	}
+	if !ok {
+		return nil, newError(ErrResponseSignatureInvalid, "response signature verification failed", nil)
+	}
+
+	if sid, _ := plaintext["sessionId"].(string); sid != session.SessionID {
+		return nil, newError(ErrSessionMismatch, "sessionId mismatch", nil)
+	}
+
+	ts, err := asInt64(plaintext["timestamp"])
+	if err != nil {
+		return nil, newError(ErrValidateResponseInvalid, "invalid response timestamp", err)
+	}
+	if abs64(time.Now().Unix()-ts) > crypto.ClockSkewSeconds {
+		return nil, newError(ErrClockSkew, "response clock skew", nil)
+	}
+
+	if code, _ := plaintext["code"].(string); code == "SESSION_EXPIRED" {
+		c.ClearSession()
+	}
+
+	success, _ := plaintext["success"].(bool)
+	code, _ := plaintext["code"].(string)
+	message, _ := plaintext["message"].(string)
+
+	return &ValidateResult{
+		Success:   success,
+		Code:      code,
+		Message:   message,
+		Status:    optionalString(plaintext["status"]),
+		ExpiresAt: optionalString(plaintext["expiresAt"]),
+		Timestamp: ts,
+	}, nil
+}
+
+func defaultHTTPPost(ctx context.Context, url string, body map[string]any) (int, map[string]any, error) {
+	payload, err := compactJSON(body)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer res.Body.Close()
+
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return res.StatusCode, map[string]any{}, nil
+	}
+	obj, err := decodeJSONObject(raw)
+	if err != nil {
+		return res.StatusCode, map[string]any{}, nil
+	}
+	return res.StatusCode, obj, nil
+}
+
+func compactJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	// Encoder adds a trailing newline; strip it for wire compactness parity.
+	b := bytes.TrimRight(buf.Bytes(), "\n")
+	return b, nil
+}
+
+func decodeJSONObject(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return map[string]any{}, nil
+	}
+	return obj, nil
+}
+
+func asInt64(v any) (int64, error) {
+	switch n := v.(type) {
+	case json.Number:
+		return n.Int64()
+	case int64:
+		return n, nil
+	case int:
+		return int64(n), nil
+	case float64:
+		return int64(n), nil
+	default:
+		return 0, fmt.Errorf("not an integer: %T", v)
+	}
+}
+
+func abs64(n int64) int64 {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
+func optionalString(v any) *string {
+	if v == nil {
+		return nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return nil
+	}
+	return &s
+}
