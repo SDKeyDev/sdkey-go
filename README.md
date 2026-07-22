@@ -7,7 +7,7 @@ Implements the sealed session protocol: Ed25519-verified handshake, HKDF session
 ## Install
 
 ```bash
-go get github.com/SDKeyDev/sdkey-go@v0.2.0
+go get github.com/SDKeyDev/sdkey-go@v0.3.0
 ```
 
 Requires Go 1.22+.
@@ -35,8 +35,11 @@ func main() {
 		AppPublicKeyB64: "YOUR_APP_PUBLIC_KEY_BASE64",
 	})
 
-	// Pass "" for hwid on web clients (omits the JSON key).
-	result, err := client.Validate(context.Background(), "SDKY-XXXX-XXXX-XXXX-XXXX", "machine-hwid")
+	hwid, err := sdkey.GetHardwareID() // desktop; use "" on web
+	if err != nil {
+		log.Fatal(err)
+	}
+	result, err := client.Validate(context.Background(), "SDKY-XXXX-XXXX-XXXX-XXXX", hwid)
 	if err != nil {
 		if se, ok := err.(*sdkey.Error); ok {
 			log.Fatalf("%s %s (server=%s)", se.Code, se.Message, se.ServerCode)
@@ -53,7 +56,9 @@ func main() {
 
 `Validate` calls `Init` automatically when no session exists. Sessions last ~15 minutes server-side; on `SESSION_EXPIRED` the client clears local state so the next call re-handshakes.
 
-**HWID** is optional. Omit it (empty string) for web clients — the server skips HWID lock, mismatch, and HWID-ban checks. IP bans still apply.
+### Hardware ID
+
+`GetHardwareID()` reads a stable OS machine identifier (Windows `MachineGuid`, Linux `/etc/machine-id`, macOS `IOPlatformUUID`), SHA-256-hashes the trimmed UTF-8 bytes, and returns lowercase hex. It is **opt-in** — pass the result into `Validate` / `Register` / `Login` / `Upgrade` for desktop binding; pass `""` on web so the server skips HWID lock, mismatch, and HWID-ban checks (IP bans still apply). On unsupported platforms or missing IDs it returns `*Error` with code `HWID_UNAVAILABLE` (never invents a random ID).
 
 ## Client auth (register / login / upgrade)
 
@@ -64,7 +69,7 @@ reg, err := client.Register(context.Background(), sdkey.RegisterOptions{
 	Username:   "player1",
 	Password:   "password123",
 	LicenseKey: "SDKY-XXXX-XXXX-XXXX-XXXX", // may be required by app settings
-	HWID:       "machine-hwid",             // optional
+	HWID:       "", // optional; sdkey.GetHardwareID() on desktop
 })
 if err != nil {
 	log.Fatal(err)
@@ -158,13 +163,14 @@ Per-app `responseMessages` may customize these strings. The SDK returns them as-
 - `Init(ctx)` — challenge handshake; verifies the signed hello; derives the AES session key
 - `Validate(ctx, licenseKey, hwid)` — sealed validate; empty `hwid` omits the field; **always** decrypts then verifies Ed25519 before trusting `success`
 - `Register(ctx, opts)` / `Login(ctx, opts)` / `Upgrade(ctx, opts)` — plaintext `/api/v1/client/*`
+- `GetHardwareID()` — SHA-256 hex of a stable OS machine ID (desktop opt-in)
 - `Session()` / `GetSession()` / `ClearSession()` — inspect or drop the local crypto session
 
 ### Errors
 
 Protocol / transport failures return `*sdkey.Error` with a `Code` and optional `ServerCode`:
 
-`INIT_FAILED` · `HELLO_SIGNATURE_INVALID` · `VALIDATE_RESPONSE_INVALID` · `RESPONSE_SIGNATURE_INVALID` · `SESSION_MISMATCH` · `CLOCK_SKEW` · `AUTH_FAILED` · `NETWORK`
+`INIT_FAILED` · `HELLO_SIGNATURE_INVALID` · `VALIDATE_RESPONSE_INVALID` · `RESPONSE_SIGNATURE_INVALID` · `SESSION_MISMATCH` · `CLOCK_SKEW` · `AUTH_FAILED` · `NETWORK` · `HWID_UNAVAILABLE`
 
 License denials return a normal `ValidateResult` with `Success=false`. Auth business failures return `ClientAuthResult` with `Success=false` and server `Error` / `Code`.
 

@@ -14,6 +14,7 @@ const (
 	ErrClockSkew                ErrorCode = "CLOCK_SKEW"
 	ErrAuthFailed               ErrorCode = "AUTH_FAILED"
 	ErrNetwork                  ErrorCode = "NETWORK"
+	ErrHWIDUnavailable          ErrorCode = "HWID_UNAVAILABLE"
 	ErrUnknown                  ErrorCode = "UNKNOWN"
 )
 
