@@ -13,8 +13,8 @@ type ClientOptions struct {
 	// AppID is the application UUID from the SDKey dashboard.
 	AppID string
 	// AppVersion is the exact application version string. Sent as clientVersion
-	// on session init and client auth; must match applications.version or the
-	// server returns APP_OUTDATED.
+	// on session init; must match applications.version or the server returns APP_OUTDATED.
+	// Sealed client-auth binds the app via the crypto session (no appId/clientVersion in inner body).
 	AppVersion string
 	// AppPublicKeyB64 is the raw Ed25519 public key (32 bytes), standard or URL-safe base64.
 	AppPublicKeyB64 string
@@ -43,8 +43,8 @@ type ValidateResult struct {
 	Timestamp        int64
 }
 
-// RegisterOptions is the plaintext register request (password required).
-// Optional fields are omitted from JSON when empty.
+// RegisterOptions is the sealed register inner body (password required).
+// Optional fields are omitted from the sealed JSON when empty.
 type RegisterOptions struct {
 	Username   string
 	Password   string
@@ -53,8 +53,8 @@ type RegisterOptions struct {
 	HWID       string
 }
 
-// LoginOptions is the plaintext login request.
-// HWID is omitted from JSON when empty.
+// LoginOptions is the sealed login inner body.
+// HWID is omitted from the sealed JSON when empty.
 type LoginOptions struct {
 	Username string
 	Password string
@@ -62,7 +62,7 @@ type LoginOptions struct {
 }
 
 // UpgradeOptions upgrades a user's linked license (username + license key only; no password).
-// HWID is omitted from JSON when empty.
+// HWID is omitted from the sealed JSON when empty.
 type UpgradeOptions struct {
 	Username   string
 	LicenseKey string
@@ -91,8 +91,8 @@ type ClientSessionInfo struct {
 	HWID *string
 }
 
-// ClientAuthResult is a plaintext register/login/upgrade response.
-// Success has no customizable message. Failures put server text in Error (not Message).
+// ClientAuthResult is a sealed register/login/upgrade response.
+// Failures map sealed plaintext message into Error (API field name unchanged).
 type ClientAuthResult struct {
 	Success      bool
 	SessionToken string
@@ -100,7 +100,7 @@ type ClientAuthResult struct {
 	User         *ClientUser
 	License      *ClientLicense
 	Session      *ClientSessionInfo
-	// Code and Error are set on failure (server code + customizable error text).
+	// Code and Error are set on failure (server code + sealed plaintext message).
 	Code  string
 	Error string
 }
