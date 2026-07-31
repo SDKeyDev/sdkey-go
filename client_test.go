@@ -332,26 +332,163 @@ func TestInitSurfacesServerErrorAndCode(t *testing.T) {
 	}
 }
 
-func TestRegisterLoginUpgradeClientAuth(t *testing.T) {
-	_, publicKeyB64 := generateEd25519Pair(t)
-	appID := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-	appVersion := "1.2.3"
+type sealedSessionFixture struct {
+	privateKey          ed25519.PrivateKey
+	publicKeyB64        string
+	appID               string
+	sessionID           string
+	serverNonce         []byte
+	hkdfSalt            []byte
+	capturedClientNonce []byte
+	initCount           int
+}
+
+func newSealedSessionFixture(t *testing.T) *sealedSessionFixture {
+	t.Helper()
+	priv, pub := generateEd25519Pair(t)
+	serverNonce := make([]byte, 32)
+	hkdfSalt := make([]byte, 16)
+	if _, err := rand.Read(serverNonce); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rand.Read(hkdfSalt); err != nil {
+		t.Fatal(err)
+	}
+	return &sealedSessionFixture{
+		privateKey:   priv,
+		publicKeyB64: pub,
+		appID:        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+		sessionID:    "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+		serverNonce:  serverNonce,
+		hkdfSalt:     hkdfSalt,
+	}
+}
+
+func (f *sealedSessionFixture) handleInit(t *testing.T, body map[string]any) (int, map[string]any, error) {
+	t.Helper()
+	f.initCount++
+	nonceB64, _ := body["clientNonceB64"].(string)
+	var err error
+	f.capturedClientNonce, err = crypto.Base64ToBytes(nonceB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timestamp := time.Now().Unix()
+	hello := map[string]any{
+		"appId":          f.appID,
+		"hkdfSaltB64":    crypto.BytesToBase64(f.hkdfSalt),
+		"serverNonceB64": crypto.BytesToBase64(f.serverNonce),
+		"sessionId":      f.sessionID,
+		"timestamp":      timestamp,
+		"v":              crypto.ProtocolVersion,
+	}
+	return 200, map[string]any{
+		"success":        true,
+		"hkdfSaltB64":    hello["hkdfSaltB64"],
+		"serverNonceB64": hello["serverNonceB64"],
+		"sessionId":      hello["sessionId"],
+		"timestamp":      json.Number(strconv.FormatInt(timestamp, 10)),
+		"v":              crypto.ProtocolVersion,
+		"signatureB64":   signPayload(t, f.privateKey, hello),
+	}, nil
+}
+
+func (f *sealedSessionFixture) aesKey(t *testing.T) []byte {
+	t.Helper()
+	if f.capturedClientNonce == nil {
+		t.Fatal("missing client nonce")
+	}
+	aesKey, err := crypto.DeriveSessionAESKey(
+		f.capturedClientNonce,
+		f.serverNonce,
+		crypto.BytesToBase64(f.hkdfSalt),
+		f.appID,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return aesKey
+}
+
+func (f *sealedSessionFixture) openOuter(t *testing.T, body map[string]any) map[string]any {
+	t.Helper()
+	aesKey := f.aesKey(t)
+	for _, key := range []string{"sessionId", "ivB64", "ciphertextB64", "tagB64"} {
+		if _, ok := body[key]; !ok {
+			t.Fatalf("outer envelope missing %s: %+v", key, body)
+		}
+	}
+	if _, hasAppID := body["appId"]; hasAppID {
+		t.Fatalf("outer body must not include appId: %+v", body)
+	}
+	if _, hasClientVersion := body["clientVersion"]; hasClientVersion {
+		t.Fatalf("outer body must not include clientVersion: %+v", body)
+	}
+	plain, err := crypto.OpenAESGCM(aesKey, map[string]string{
+		"ivB64":         body["ivB64"].(string),
+		"ciphertextB64": body["ciphertextB64"].(string),
+		"tagB64":        body["tagB64"].(string),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := decodeObject(t, plain)
+	if _, hasAppID := inner["appId"]; hasAppID {
+		t.Fatalf("inner must not include appId: %+v", inner)
+	}
+	if _, hasClientVersion := inner["clientVersion"]; hasClientVersion {
+		t.Fatalf("inner must not include clientVersion: %+v", inner)
+	}
+	return inner
+}
+
+func (f *sealedSessionFixture) sealAuthResponse(t *testing.T, plaintext map[string]any) (int, map[string]any, error) {
+	t.Helper()
+	aesKey := f.aesKey(t)
+	toSeal, err := json.Marshal(plaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := decodeObject(t, toSeal)
+	sealed, err := crypto.SealAESGCM(aesKey, toSeal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return 200, map[string]any{
+		"sessionId":     f.sessionID,
+		"ivB64":         sealed.IVB64,
+		"ciphertextB64": sealed.CiphertextB64,
+		"tagB64":        sealed.TagB64,
+		"signatureB64":  signPayload(t, f.privateKey, signed),
+	}, nil
+}
+
+func TestRegisterLoginUpgradeSealedClientAuth(t *testing.T) {
+	f := newSealedSessionFixture(t)
 	var lastURL string
-	var lastBody map[string]any
+	var lastInner map[string]any
 
 	httpPost := func(ctx context.Context, url string, body map[string]any) (int, map[string]any, error) {
 		lastURL = url
-		lastBody = body
-		if strings.HasSuffix(url, "/api/v1/client/register") {
-			return 201, map[string]any{
+		switch {
+		case strings.HasSuffix(url, "/api/v1/session/init"):
+			return f.handleInit(t, body)
+		case strings.HasSuffix(url, "/api/v1/client/register"):
+			lastInner = f.openOuter(t, body)
+			return f.sealAuthResponse(t, map[string]any{
 				"success":      true,
+				"code":         "OK",
+				"message":      "ok",
+				"sessionId":    f.sessionID,
+				"timestamp":    time.Now().Unix(),
+				"v":            crypto.ProtocolVersion,
 				"sessionToken": "tok-reg",
 				"expiresAt":    "2026-01-01T00:00:00.000Z",
 				"user": map[string]any{
 					"id":            "user-1",
 					"username":      "player1",
 					"email":         nil,
-					"applicationId": appID,
+					"applicationId": f.appID,
 				},
 				"license": map[string]any{
 					"id":               "lic-1",
@@ -363,39 +500,49 @@ func TestRegisterLoginUpgradeClientAuth(t *testing.T) {
 					"ip":   "203.0.113.1",
 					"hwid": "hwid-1",
 				},
-			}, nil
-		}
-		if strings.HasSuffix(url, "/api/v1/client/login") {
-			return 200, map[string]any{
+			})
+		case strings.HasSuffix(url, "/api/v1/client/login"):
+			lastInner = f.openOuter(t, body)
+			return f.sealAuthResponse(t, map[string]any{
 				"success":      true,
+				"code":         "OK",
+				"message":      "ok",
+				"sessionId":    f.sessionID,
+				"timestamp":    time.Now().Unix(),
+				"v":            crypto.ProtocolVersion,
 				"sessionToken": "tok-login",
 				"expiresAt":    "2026-01-01T00:00:00.000Z",
 				"user": map[string]any{
 					"id":            "user-1",
 					"username":      "player1",
 					"email":         "a@example.com",
-					"applicationId": appID,
+					"applicationId": f.appID,
 				},
 				"license": nil,
 				"session": map[string]any{
 					"ip":   "203.0.113.1",
 					"hwid": nil,
 				},
-			}, nil
-		}
-		if strings.HasSuffix(url, "/api/v1/client/upgrade") {
-			if _, hasPassword := body["password"]; hasPassword {
+			})
+		case strings.HasSuffix(url, "/api/v1/client/upgrade"):
+			lastInner = f.openOuter(t, body)
+			if _, hasPassword := lastInner["password"]; hasPassword {
 				t.Fatal("upgrade must not send password")
 			}
-			return 200, map[string]any{
+			return f.sealAuthResponse(t, map[string]any{
 				"success":      true,
+				"code":         "OK",
+				"message":      "ok",
+				"sessionId":    f.sessionID,
+				"timestamp":    time.Now().Unix(),
+				"v":            crypto.ProtocolVersion,
 				"sessionToken": "tok-up",
 				"expiresAt":    "2026-01-01T00:00:00.000Z",
 				"user": map[string]any{
 					"id":            "user-1",
 					"username":      "player1",
 					"email":         nil,
-					"applicationId": appID,
+					"applicationId": f.appID,
 				},
 				"license": map[string]any{
 					"id":               "lic-2",
@@ -407,16 +554,17 @@ func TestRegisterLoginUpgradeClientAuth(t *testing.T) {
 					"ip":   "203.0.113.1",
 					"hwid": "hwid-1",
 				},
-			}, nil
+			})
+		default:
+			return 404, map[string]any{"error": "not found"}, nil
 		}
-		return 404, map[string]any{"error": "not found"}, nil
 	}
 
 	client := sdkey.NewClient(sdkey.ClientOptions{
 		APIBaseURL:      "https://api.example.test",
-		AppID:           appID,
-		AppVersion:      appVersion,
-		AppPublicKeyB64: publicKeyB64,
+		AppID:           f.appID,
+		AppVersion:      "1.2.3",
+		AppPublicKeyB64: f.publicKeyB64,
 		HTTPPost:        httpPost,
 	})
 
@@ -435,8 +583,11 @@ func TestRegisterLoginUpgradeClientAuth(t *testing.T) {
 	if !strings.HasSuffix(lastURL, "/api/v1/client/register") {
 		t.Fatalf("url = %s", lastURL)
 	}
-	if lastBody["clientVersion"] != appVersion || lastBody["appId"] != appID {
-		t.Fatalf("register body = %+v", lastBody)
+	if lastInner["username"] != "player1" || lastInner["password"] != "password123" || lastInner["licenseKey"] != "SDKY-AAAA" || lastInner["hwid"] != "hwid-1" {
+		t.Fatalf("register inner = %+v", lastInner)
+	}
+	if lastInner["nonce"] == nil || lastInner["timestamp"] == nil || lastInner["v"] == nil {
+		t.Fatalf("register inner missing nonce/timestamp/v: %+v", lastInner)
 	}
 
 	login, err := client.Login(context.Background(), sdkey.LoginOptions{
@@ -449,8 +600,8 @@ func TestRegisterLoginUpgradeClientAuth(t *testing.T) {
 	if !login.Success || login.SessionToken != "tok-login" || login.License != nil {
 		t.Fatalf("login = %+v", login)
 	}
-	if _, ok := lastBody["hwid"]; ok {
-		t.Fatalf("login should omit empty hwid: %+v", lastBody)
+	if _, ok := lastInner["hwid"]; ok {
+		t.Fatalf("login should omit empty hwid: %+v", lastInner)
 	}
 
 	up, err := client.Upgrade(context.Background(), sdkey.UpgradeOptions{
@@ -464,27 +615,41 @@ func TestRegisterLoginUpgradeClientAuth(t *testing.T) {
 	if !up.Success || up.License == nil || up.License.SubscriptionTier != 3 {
 		t.Fatalf("upgrade = %+v", up)
 	}
-	if _, hasPassword := lastBody["password"]; hasPassword {
-		t.Fatal("upgrade body must not include password")
+	if _, hasPassword := lastInner["password"]; hasPassword {
+		t.Fatal("upgrade inner must not include password")
+	}
+	if f.initCount != 1 {
+		t.Fatalf("expected one session init across auth calls, got %d", f.initCount)
 	}
 }
 
-func TestClientAuthSurfacesServerError(t *testing.T) {
-	_, publicKeyB64 := generateEd25519Pair(t)
+func TestClientAuthSurfacesSealedFailureMessage(t *testing.T) {
+	f := newSealedSessionFixture(t)
 
 	httpPost := func(ctx context.Context, url string, body map[string]any) (int, map[string]any, error) {
-		return 403, map[string]any{
-			"success": false,
-			"error":   "License tier must be higher than the current tier",
-			"code":    "TIER_NOT_HIGHER",
-		}, nil
+		switch {
+		case strings.HasSuffix(url, "/api/v1/session/init"):
+			return f.handleInit(t, body)
+		case strings.HasSuffix(url, "/api/v1/client/upgrade"):
+			_ = f.openOuter(t, body)
+			return f.sealAuthResponse(t, map[string]any{
+				"success":   false,
+				"code":      "TIER_NOT_HIGHER",
+				"message":   "License tier must be higher than the current tier",
+				"sessionId": f.sessionID,
+				"timestamp": time.Now().Unix(),
+				"v":         crypto.ProtocolVersion,
+			})
+		default:
+			return 404, map[string]any{"error": "not found"}, nil
+		}
 	}
 
 	client := sdkey.NewClient(sdkey.ClientOptions{
 		APIBaseURL:      "https://api.example.test",
-		AppID:           "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+		AppID:           f.appID,
 		AppVersion:      "1.0.0",
-		AppPublicKeyB64: publicKeyB64,
+		AppPublicKeyB64: f.publicKeyB64,
 		HTTPPost:        httpPost,
 	})
 
@@ -500,6 +665,84 @@ func TestClientAuthSurfacesServerError(t *testing.T) {
 	}
 	if res.Error != "License tier must be higher than the current tier" {
 		t.Fatalf("error = %q", res.Error)
+	}
+}
+
+func TestClientAuthReusesExistingSession(t *testing.T) {
+	f := newSealedSessionFixture(t)
+
+	httpPost := func(ctx context.Context, url string, body map[string]any) (int, map[string]any, error) {
+		switch {
+		case strings.HasSuffix(url, "/api/v1/session/init"):
+			return f.handleInit(t, body)
+		case strings.HasSuffix(url, "/api/v1/licenses/validate"):
+			_ = f.openOuter(t, body)
+			return f.sealAuthResponse(t, map[string]any{
+				"success":          true,
+				"code":             "OK",
+				"message":          "validated",
+				"status":           "active",
+				"expiresAt":        nil,
+				"subscriptionTier": 0,
+				"sessionId":        f.sessionID,
+				"timestamp":        time.Now().Unix(),
+				"v":                crypto.ProtocolVersion,
+			})
+		case strings.HasSuffix(url, "/api/v1/client/login"):
+			_ = f.openOuter(t, body)
+			return f.sealAuthResponse(t, map[string]any{
+				"success":      true,
+				"code":         "OK",
+				"message":      "ok",
+				"sessionId":    f.sessionID,
+				"timestamp":    time.Now().Unix(),
+				"v":            crypto.ProtocolVersion,
+				"sessionToken": "tok-login",
+				"expiresAt":    "2026-01-01T00:00:00.000Z",
+				"user": map[string]any{
+					"id":            "user-1",
+					"username":      "player1",
+					"email":         nil,
+					"applicationId": f.appID,
+				},
+				"license": nil,
+				"session": map[string]any{
+					"ip":   "203.0.113.1",
+					"hwid": nil,
+				},
+			})
+		default:
+			return 404, map[string]any{"error": "not found"}, nil
+		}
+	}
+
+	client := sdkey.NewClient(sdkey.ClientOptions{
+		APIBaseURL:      "https://api.example.test",
+		AppID:           f.appID,
+		AppVersion:      "1.0.0",
+		AppPublicKeyB64: f.publicKeyB64,
+		HTTPPost:        httpPost,
+	})
+
+	if _, err := client.Validate(context.Background(), "SDKY-TEST", ""); err != nil {
+		t.Fatal(err)
+	}
+	if f.initCount != 1 {
+		t.Fatalf("initCount after validate = %d", f.initCount)
+	}
+
+	login, err := client.Login(context.Background(), sdkey.LoginOptions{
+		Username: "player1",
+		Password: "password123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !login.Success || login.SessionToken != "tok-login" {
+		t.Fatalf("login = %+v", login)
+	}
+	if f.initCount != 1 {
+		t.Fatalf("expected auth to reuse session (no second init), got initCount=%d", f.initCount)
 	}
 }
 
