@@ -7,7 +7,7 @@ Implements the sealed session protocol: Ed25519-verified handshake, HKDF session
 ## Install
 
 ```bash
-go get github.com/SDKeyDev/sdkey-go@v0.3.0
+go get github.com/SDKeyDev/sdkey-go@v0.4.0
 ```
 
 Requires Go 1.22+.
@@ -195,7 +195,7 @@ This package does **not** implement developer tooling / Bearer (`sdk_live_…`) 
 - Do not skip signature verification — that is the anti-spoof binding.
 - This package is open source; the SDKey server remains a separate product.
 
-## Breaking change
+## Breaking change (v0.4.0)
 
 Plaintext register/login/upgrade bodies are no longer sent. Production APIs with `CRYPTO_ENFORCE=true` reject plaintext client-auth with `CRYPTO_REQUIRED`.
 
