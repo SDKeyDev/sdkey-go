@@ -2,19 +2,19 @@
 
 Official Go client for [SDKey](https://docs.sdkey.dev) license authentication.
 
-Implements the sealed session protocol: Ed25519-verified handshake, HKDF session keys, and AES-256-GCM validate envelopes, plus plaintext register/login/upgrade. See [PROTOCOL.md](./PROTOCOL.md).
+Implements the sealed session protocol: Ed25519-verified handshake, HKDF session keys, and AES-256-GCM envelopes for validate **and** register/login/upgrade. See [PROTOCOL.md](./PROTOCOL.md).
 
 ## Install
 
 ```bash
-go get github.com/SDKeyDev/sdkey-go@v0.3.0
+go get github.com/SDKeyDev/sdkey-go@v0.4.0
 ```
 
 Requires Go 1.22+.
 
 ## Quick start
 
-Embed these values from the SDKey dashboard when you ship your app. **`AppVersion` must exactly match** the application's configured version or session init / client auth return `APP_OUTDATED`.
+Embed these values from the SDKey dashboard when you ship your app. **`AppVersion` must exactly match** the application's configured version or session init returns `APP_OUTDATED`.
 
 ```go
 package main
@@ -54,7 +54,7 @@ func main() {
 }
 ```
 
-`Validate` calls `Init` automatically when no session exists. Sessions last ~15 minutes server-side; on `SESSION_EXPIRED` the client clears local state so the next call re-handshakes.
+`Validate` / `Register` / `Login` / `Upgrade` call `Init` automatically when no session exists. Sessions last ~15 minutes server-side; on `SESSION_EXPIRED` the client clears local state so the next call re-handshakes.
 
 ### Hardware ID
 
@@ -62,7 +62,7 @@ func main() {
 
 ## Client auth (register / login / upgrade)
 
-These calls are **plaintext JSON** (not AES-sealed). They still send `appId` + `clientVersion`.
+These calls use the **same sealed wire model as validate**: outer `{ sessionId, ivB64, ciphertextB64, tagB64 }`. Application binding comes from the crypto session — do **not** put `appId` / `clientVersion` in the inner body. With `CRYPTO_ENFORCE=true`, plaintext client-auth bodies are rejected (`CRYPTO_REQUIRED`).
 
 ```go
 reg, err := client.Register(context.Background(), sdkey.RegisterOptions{
@@ -75,7 +75,7 @@ if err != nil {
 	log.Fatal(err)
 }
 if !reg.Success {
-	log.Fatalf("%s: %s", reg.Code, reg.Error)
+	log.Fatalf("%s: %s", reg.Code, reg.Error) // Error maps sealed plaintext message
 }
 fmt.Println("session", reg.SessionToken, reg.ExpiresAt)
 
@@ -93,7 +93,7 @@ up, err := client.Upgrade(context.Background(), sdkey.UpgradeOptions{
 _ = up
 ```
 
-The opaque `sessionToken` from auth is **not** the crypto `sessionId` used for sealed validate.
+The opaque `sessionToken` from auth is **not** the crypto `sessionId` used for sealed envelopes.
 
 ## Where `message` vs `error` appears
 
@@ -103,7 +103,7 @@ Per-app `responseMessages` may customize these strings. The SDK returns them as-
 |---|---|---|
 | Session init | *(none)* | `error` (on `*sdkey.Error.Message`, plus `ServerCode`) |
 | Sealed validate | `message` | `message` |
-| Client register/login/upgrade | *(none)* | `error` (on `ClientAuthResult.Error`) |
+| Sealed register/login/upgrade | `message` (wire) | `message` → `ClientAuthResult.Error` |
 
 ### Sealed validate success
 
@@ -136,7 +136,20 @@ Per-app `responseMessages` may customize these strings. The SDK returns them as-
 }
 ```
 
-### Session init / client auth failure
+### Sealed client-auth failure
+
+```json
+{
+  "success": false,
+  "code": "TIER_NOT_HIGHER",
+  "message": "License tier must be higher than the current tier",
+  "sessionId": "...",
+  "timestamp": 1720000001,
+  "v": 1
+}
+```
+
+### Session init failure
 
 ```json
 {
@@ -154,7 +167,7 @@ Per-app `responseMessages` may customize these strings. The SDK returns them as-
 |---|---|---|
 | `APIBaseURL` | `string` | API origin (no trailing slash) |
 | `AppID` | `string` | Application UUID |
-| `AppVersion` | `string` | Exact app version → sent as `clientVersion` |
+| `AppVersion` | `string` | Exact app version → sent as `clientVersion` on session init |
 | `AppPublicKeyB64` | `string` | Raw Ed25519 public key (32 bytes), base64 |
 | `HTTPPost` | `HTTPPost` | Optional HTTP POST override (tests / custom transport) |
 
@@ -162,7 +175,7 @@ Per-app `responseMessages` may customize these strings. The SDK returns them as-
 
 - `Init(ctx)` — challenge handshake; verifies the signed hello; derives the AES session key
 - `Validate(ctx, licenseKey, hwid)` — sealed validate; empty `hwid` omits the field; **always** decrypts then verifies Ed25519 before trusting `success`
-- `Register(ctx, opts)` / `Login(ctx, opts)` / `Upgrade(ctx, opts)` — plaintext `/api/v1/client/*`
+- `Register(ctx, opts)` / `Login(ctx, opts)` / `Upgrade(ctx, opts)` — sealed `/api/v1/client/*` (same envelope + verify order as validate)
 - `GetHardwareID()` — SHA-256 hex of a stable OS machine ID (desktop opt-in)
 - `Session()` / `GetSession()` / `ClearSession()` — inspect or drop the local crypto session
 
@@ -172,7 +185,7 @@ Protocol / transport failures return `*sdkey.Error` with a `Code` and optional `
 
 `INIT_FAILED` · `HELLO_SIGNATURE_INVALID` · `VALIDATE_RESPONSE_INVALID` · `RESPONSE_SIGNATURE_INVALID` · `SESSION_MISMATCH` · `CLOCK_SKEW` · `AUTH_FAILED` · `NETWORK` · `HWID_UNAVAILABLE`
 
-License denials return a normal `ValidateResult` with `Success=false`. Auth business failures return `ClientAuthResult` with `Success=false` and server `Error` / `Code`.
+License denials return a normal `ValidateResult` with `Success=false`. Auth business failures return `ClientAuthResult` with `Success=false` and server `Code` / `Error` (from sealed `message`).
 
 This package does **not** implement developer tooling / Bearer (`sdk_live_…`) management APIs.
 
@@ -181,6 +194,10 @@ This package does **not** implement developer tooling / Bearer (`sdk_live_…`) 
 - Never ship app **private** keys in a client.
 - Do not skip signature verification — that is the anti-spoof binding.
 - This package is open source; the SDKey server remains a separate product.
+
+## Breaking change (v0.4.0)
+
+Plaintext register/login/upgrade bodies are no longer sent. Production APIs with `CRYPTO_ENFORCE=true` reject plaintext client-auth with `CRYPTO_REQUIRED`.
 
 ## Development
 

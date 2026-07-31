@@ -17,9 +17,8 @@ import (
 
 // Client is the SDKey license client.
 //
-// Flow: Init (session handshake) → Validate (sealed request).
-// Validate calls Init automatically when no session exists.
-// Register / Login / Upgrade are plaintext JSON client-auth helpers (not sealed).
+// Flow: Init (session handshake) → sealed Validate / Register / Login / Upgrade.
+// Sealed operations call Init automatically when no session exists.
 type Client struct {
 	apiBaseURL      string
 	appID           string
@@ -56,7 +55,7 @@ func (c *Client) GetSession() *SessionState {
 	return c.Session()
 }
 
-// ClearSession drops the current session (next Validate will re-init).
+// ClearSession drops the current session (next sealed call will re-init).
 func (c *Client) ClearSession() {
 	c.session = nil
 }
@@ -138,10 +137,9 @@ func (c *Client) Init(ctx context.Context) (*SessionState, error) {
 	return c.session, nil
 }
 
-// Validate sealed-validates a license key.
-// Pass an empty hwid to omit the HWID field (web clients). When present, HWID lock/mismatch/ban apply.
-// Always decrypts then verifies the Ed25519 signature before trusting success.
-func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*ValidateResult, error) {
+// sealedRpc seals inner, POSTs to /api/v1/{path}, then open → verify → sessionId + skew.
+// Caller honors success after crypto checks complete.
+func (c *Client) sealedRpc(ctx context.Context, path string, inner map[string]any) (map[string]any, error) {
 	if c.session == nil || c.publicKey == nil {
 		if _, err := c.Init(ctx); err != nil {
 			return nil, err
@@ -150,28 +148,14 @@ func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*Valida
 	session := c.session
 	publicKey := c.publicKey
 
-	nonce := make([]byte, crypto.ValidateNonceBytes)
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, newError(ErrUnknown, "generate validate nonce failed", err)
-	}
-
-	inner := map[string]any{
-		"licenseKey": licenseKey,
-		"nonce":      crypto.BytesToBase64(nonce),
-		"timestamp":  time.Now().Unix(),
-		"v":          crypto.ProtocolVersion,
-	}
-	if hwid != "" {
-		inner["hwid"] = hwid
-	}
 	innerJSON, err := compactJSON(inner)
 	if err != nil {
-		return nil, newError(ErrUnknown, "encode validate payload failed", err)
+		return nil, newError(ErrUnknown, "encode sealed payload failed", err)
 	}
 
 	sealed, err := crypto.SealAESGCM(session.AESKey, innerJSON)
 	if err != nil {
-		return nil, newError(ErrUnknown, "seal validate payload failed", err)
+		return nil, newError(ErrUnknown, "seal payload failed", err)
 	}
 
 	reqBody := map[string]any{
@@ -181,9 +165,9 @@ func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*Valida
 		"tagB64":        sealed.TagB64,
 	}
 
-	_, envelope, err := c.httpPost(ctx, c.apiBaseURL+"/api/v1/licenses/validate", reqBody)
+	_, envelope, err := c.httpPost(ctx, c.apiBaseURL+"/api/v1/"+path, reqBody)
 	if err != nil {
-		return nil, newError(ErrNetwork, "validate request failed", err)
+		return nil, newError(ErrNetwork, path+" request failed", err)
 	}
 
 	ivB64, _ := envelope["ivB64"].(string)
@@ -195,12 +179,16 @@ func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*Valida
 		if code, _ := envelope["code"].(string); code == "SESSION_EXPIRED" {
 			c.ClearSession()
 		}
-		msg := "invalid validate response"
+		msg := "invalid " + path + " response"
 		if e, ok := envelope["error"].(string); ok && e != "" {
 			msg = e
 		}
 		serverCode, _ := envelope["code"].(string)
-		return nil, newErrorWithServerCode(ErrValidateResponseInvalid, msg, serverCode, nil)
+		errCode := ErrValidateResponseInvalid
+		if strings.HasPrefix(path, "client/") {
+			errCode = ErrAuthFailed
+		}
+		return nil, newErrorWithServerCode(errCode, msg, serverCode, nil)
 	}
 
 	plainBytes, err := crypto.OpenAESGCM(session.AESKey, map[string]string{
@@ -209,12 +197,20 @@ func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*Valida
 		"tagB64":        tagB64,
 	})
 	if err != nil {
-		return nil, newError(ErrValidateResponseInvalid, "decrypt validate response failed", err)
+		errCode := ErrValidateResponseInvalid
+		if strings.HasPrefix(path, "client/") {
+			errCode = ErrAuthFailed
+		}
+		return nil, newError(errCode, "decrypt "+path+" response failed", err)
 	}
 
 	plaintext, err := decodeJSONObject(plainBytes)
 	if err != nil {
-		return nil, newError(ErrValidateResponseInvalid, "invalid validate plaintext JSON", err)
+		errCode := ErrValidateResponseInvalid
+		if strings.HasPrefix(path, "client/") {
+			errCode = ErrAuthFailed
+		}
+		return nil, newError(errCode, "invalid "+path+" plaintext JSON", err)
 	}
 
 	ok, err := crypto.VerifySignature(publicKey, plaintext, signatureB64)
@@ -231,7 +227,11 @@ func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*Valida
 
 	ts, err := asInt64(plaintext["timestamp"])
 	if err != nil {
-		return nil, newError(ErrValidateResponseInvalid, "invalid response timestamp", err)
+		errCode := ErrValidateResponseInvalid
+		if strings.HasPrefix(path, "client/") {
+			errCode = ErrAuthFailed
+		}
+		return nil, newError(errCode, "invalid response timestamp", err)
 	}
 	if abs64(time.Now().Unix()-ts) > crypto.ClockSkewSeconds {
 		return nil, newError(ErrClockSkew, "response clock skew", nil)
@@ -239,6 +239,38 @@ func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*Valida
 
 	if code, _ := plaintext["code"].(string); code == "SESSION_EXPIRED" {
 		c.ClearSession()
+	}
+
+	return plaintext, nil
+}
+
+// Validate sealed-validates a license key.
+// Pass an empty hwid to omit the HWID field (web clients). When present, HWID lock/mismatch/ban apply.
+// Always decrypts then verifies the Ed25519 signature before trusting success.
+func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*ValidateResult, error) {
+	nonce := make([]byte, crypto.ValidateNonceBytes)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, newError(ErrUnknown, "generate validate nonce failed", err)
+	}
+
+	inner := map[string]any{
+		"licenseKey": licenseKey,
+		"nonce":      crypto.BytesToBase64(nonce),
+		"timestamp":  time.Now().Unix(),
+		"v":          crypto.ProtocolVersion,
+	}
+	if hwid != "" {
+		inner["hwid"] = hwid
+	}
+
+	plaintext, err := c.sealedRpc(ctx, "licenses/validate", inner)
+	if err != nil {
+		return nil, err
+	}
+
+	ts, err := asInt64(plaintext["timestamp"])
+	if err != nil {
+		return nil, newError(ErrValidateResponseInvalid, "invalid response timestamp", err)
 	}
 
 	success, _ := plaintext["success"].(bool)
@@ -256,73 +288,76 @@ func (c *Client) Validate(ctx context.Context, licenseKey, hwid string) (*Valida
 	}, nil
 }
 
-// Register creates a user account via POST /api/v1/client/register (plaintext JSON).
-// Business failures return ClientAuthResult with Success=false and server Error/Code.
+// Register creates a user account via sealed POST /api/v1/client/register.
+// Business failures return ClientAuthResult with Success=false and server Code/Error (from message).
 func (c *Client) Register(ctx context.Context, opts RegisterOptions) (*ClientAuthResult, error) {
-	body := map[string]any{
-		"appId":         c.appID,
-		"username":      opts.Username,
-		"password":      opts.Password,
-		"clientVersion": c.appVersion,
+	fields := map[string]any{
+		"username": opts.Username,
+		"password": opts.Password,
 	}
 	if opts.Email != "" {
-		body["email"] = opts.Email
+		fields["email"] = opts.Email
 	}
 	if opts.LicenseKey != "" {
-		body["licenseKey"] = opts.LicenseKey
+		fields["licenseKey"] = opts.LicenseKey
 	}
 	if opts.HWID != "" {
-		body["hwid"] = opts.HWID
+		fields["hwid"] = opts.HWID
 	}
-	return c.clientAuth(ctx, "/api/v1/client/register", body)
+	return c.clientAuth(ctx, "register", fields)
 }
 
-// Login authenticates via POST /api/v1/client/login (plaintext JSON).
+// Login authenticates via sealed POST /api/v1/client/login.
 func (c *Client) Login(ctx context.Context, opts LoginOptions) (*ClientAuthResult, error) {
-	body := map[string]any{
-		"appId":         c.appID,
-		"username":      opts.Username,
-		"password":      opts.Password,
-		"clientVersion": c.appVersion,
+	fields := map[string]any{
+		"username": opts.Username,
+		"password": opts.Password,
 	}
 	if opts.HWID != "" {
-		body["hwid"] = opts.HWID
+		fields["hwid"] = opts.HWID
 	}
-	return c.clientAuth(ctx, "/api/v1/client/login", body)
+	return c.clientAuth(ctx, "login", fields)
 }
 
-// Upgrade links a higher-tier license via POST /api/v1/client/upgrade.
+// Upgrade links a higher-tier license via sealed POST /api/v1/client/upgrade.
 // Sends username + licenseKey only (no password).
 func (c *Client) Upgrade(ctx context.Context, opts UpgradeOptions) (*ClientAuthResult, error) {
-	body := map[string]any{
-		"appId":         c.appID,
-		"username":      opts.Username,
-		"licenseKey":    opts.LicenseKey,
-		"clientVersion": c.appVersion,
+	fields := map[string]any{
+		"username":   opts.Username,
+		"licenseKey": opts.LicenseKey,
 	}
 	if opts.HWID != "" {
-		body["hwid"] = opts.HWID
+		fields["hwid"] = opts.HWID
 	}
-	return c.clientAuth(ctx, "/api/v1/client/upgrade", body)
+	return c.clientAuth(ctx, "upgrade", fields)
 }
 
-func (c *Client) clientAuth(ctx context.Context, path string, body map[string]any) (*ClientAuthResult, error) {
-	if c.appVersion == "" {
-		return nil, newError(ErrAuthFailed, "AppVersion is required", nil)
+func (c *Client) clientAuth(ctx context.Context, path string, fields map[string]any) (*ClientAuthResult, error) {
+	nonce := make([]byte, crypto.ValidateNonceBytes)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, newError(ErrUnknown, "generate auth nonce failed", err)
 	}
 
-	status, resp, err := c.httpPost(ctx, c.apiBaseURL+path, body)
+	inner := make(map[string]any, len(fields)+3)
+	for k, v := range fields {
+		inner[k] = v
+	}
+	inner["nonce"] = crypto.BytesToBase64(nonce)
+	inner["timestamp"] = time.Now().Unix()
+	inner["v"] = crypto.ProtocolVersion
+
+	plaintext, err := c.sealedRpc(ctx, "client/"+path, inner)
 	if err != nil {
-		return nil, newError(ErrNetwork, "client auth request failed", err)
+		return nil, err
 	}
 
-	success, _ := resp["success"].(bool)
-	if status < 200 || status >= 300 || !success {
-		msg := "client auth failed"
-		if e, ok := resp["error"].(string); ok && e != "" {
-			msg = e
+	success, _ := plaintext["success"].(bool)
+	if !success {
+		msg := path + " failed"
+		if m, ok := plaintext["message"].(string); ok && m != "" {
+			msg = m
 		}
-		code, _ := resp["code"].(string)
+		code, _ := plaintext["code"].(string)
 		return &ClientAuthResult{
 			Success: false,
 			Code:    code,
@@ -330,7 +365,15 @@ func (c *Client) clientAuth(ctx context.Context, path string, body map[string]an
 		}, nil
 	}
 
-	return parseClientAuthSuccess(resp)
+	sessionToken := stringField(plaintext, "sessionToken")
+	expiresAt := stringField(plaintext, "expiresAt")
+	userObj, hasUser := plaintext["user"].(map[string]any)
+	sessObj, hasSession := plaintext["session"].(map[string]any)
+	if sessionToken == "" || expiresAt == "" || !hasUser || userObj == nil || !hasSession || sessObj == nil {
+		return nil, newError(ErrAuthFailed, "invalid "+path+" success response", nil)
+	}
+
+	return parseClientAuthSuccess(plaintext)
 }
 
 func parseClientAuthSuccess(resp map[string]any) (*ClientAuthResult, error) {
